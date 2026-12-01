@@ -53,6 +53,8 @@ Why it matters: when the band disconnects, the app cancels in-flight PFTP operat
 - Upstream 8.5.0 also adds `PolarApiCallGuard`: a guarded call (offline-recording list/get/remove/settings, activity, sleep, logging, training) fails at once with `PolarSdkConcurrentApiCallException` / `PolarErrors.concurrentApiCall` while another guarded call runs on the same device, instead of waiting.
 - Still fork-only: `getFileListWithSizes`, `fetchSession`/`sessionPmdClientReady`, public `PolarFirmwareVersionInfo`, the PMD backwards-frame timestamp fix (`350d34ab`, first shipped in `6.13.3-visible`), and the `-visible` version strings.
 - The fork's `BlePsFtpClientTest` additions (both platforms) still pass next to upstream's.
+- Upstream 8.6.0 (both platforms) sends the RFC76 host interrupt frame (`00 00 00`, write with response) when a transmitted request, query or write is cancelled while the link is up, waits up to 5 s for its ack and then drains stale response frames for up to 2 s. A cancelled call therefore returns up to ~7 s later than before, and the next PS-FTP operation waits behind it; on disconnect it returns at once.
+- Running the iOS tests: since 8.5.0 `iOSCommunicationsTests` uses `PolarBleSdk` types without a target dependency, so `xcodebuild test -scheme iOSCommunications` fails to link whenever the test bundle links before `PolarBleSdk.framework`. Build the `PolarBleSdk` scheme into the same DerivedData first.
 
 ## Where
 
