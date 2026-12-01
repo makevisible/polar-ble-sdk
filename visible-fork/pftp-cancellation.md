@@ -1,6 +1,6 @@
 # PFTP cancellation: 6.13.x vs 8.x-visible
 
-Why it matters: when the band disconnects, the app cancels in-flight PFTP operations (file sync, sleep data, firmware) so they fail fast instead of hanging for the 90 s protocol timeout (900 s for sleep archives). Upstream 8.0 deleted the machinery that made this work. The fork restored it in `8.0.1-visible`; the status sections below say which parts upstream has since taken over.
+Why it matters: when the band disconnects, the app cancels in-flight PFTP operations (file sync, sleep data, firmware) so they fail fast instead of hanging for the 90 s protocol timeout (900 s for sleep archives). Upstream 8.0 deleted the machinery that made this work. The fork restored it in `8.0.1-visible`; the status sections below say which parts upstream has since taken over (all of it by 8.5.0).
 
 ## How it worked on 6.13.x (Rx)
 
@@ -45,6 +45,14 @@ Why it matters: when the band disconnects, the app cancels in-flight PFTP operat
 ## Status at 8.4.0-visible
 
 - Upstream 8.4.0 is a docs-and-tests release for the code the fork touches: the only source edits in fork-patched files are a `serializedBytes` → `serializedData` rename in `BlePsFtpClient.swift` and the Android `search()` flow rewritten from `callbackFlow`/`awaitClose` to `flow`/`try-finally` in `BDDeviceListenerImpl.kt` (the fork's log line moved into the `finally`). Every fork patch above carries over unchanged.
+
+## Status at 8.6.0-visible
+
+- iOS: upstream 8.5.0 (#883, #889) re-implemented the fork's iOS patch: `withTaskCancellationHandler` on `request`, `query`, `sendNotification` and `waitPsFtpReady`, `onTermination` on `write` and `listOfflineRecordings`, a cancelable `transmitNotificationPacket`, exactly-once continuations (`PsFtpContinuation`), a `completionBlock` that resolves operations cancelled before they start, and waits that poll for cancellation every 100 ms. A cancel after the link drops now throws `gattDisconnected` instead of `operationCanceled`. The fork takes upstream's `BlePsFtpClient.swift`, `AsyncCombineHelpers.swift` (`asyncPublisher`) and `PolarBleApiImpl+OfflineRecording.swift` whole and dropped `AtomicList.signal()`; only the cancellation trace log lines (`streamPublisher`, stream `onTermination`s in `PolarBleApiImpl.swift`) remain fork-side.
+- Android: upstream 8.5.0 adopted the fork's `runInterruptible` in `BleGattBase.waitNotificationEnabled`, so the file is upstream's. The fork keeps its distinct cancellation log lines.
+- Upstream 8.5.0 also adds `PolarApiCallGuard`: a guarded call (offline-recording list/get/remove/settings, activity, sleep, logging, training) fails at once with `PolarSdkConcurrentApiCallException` / `PolarErrors.concurrentApiCall` while another guarded call runs on the same device, instead of waiting.
+- Still fork-only: `getFileListWithSizes`, `fetchSession`/`sessionPmdClientReady`, public `PolarFirmwareVersionInfo`, the PMD backwards-frame timestamp fix (`350d34ab`, first shipped in `6.13.3-visible`), and the `-visible` version strings.
+- The fork's `BlePsFtpClientTest` additions (both platforms) still pass next to upstream's.
 
 ## Where
 
