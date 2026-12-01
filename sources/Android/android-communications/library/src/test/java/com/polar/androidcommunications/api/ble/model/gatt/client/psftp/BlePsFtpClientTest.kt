@@ -17,10 +17,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeoutOrNull
@@ -176,8 +172,13 @@ internal class BlePsFtpClientTest {
     fun `test psftp client request cancellation interrupts blocking wait and unblocks caller`() = runBlocking {
         // Arrange: local ATT writes succeed immediately, but the device never sends a response,
         // so request() blocks forever in readResponse() unless cancellation interrupts it.
+        // Writes with response (the host interrupt frame sent on cancellation) are acked as such.
         every { mockGattTxInterface.transmitMessages(any(), any(), any(), any()) } answers {
-            blePsFtpClient.processServiceDataWritten(RFC77_PFTP_MTU_CHARACTERISTIC, 0)
+            if (arg<Boolean>(3)) {
+                blePsFtpClient.processServiceDataWrittenWithResponse(RFC77_PFTP_MTU_CHARACTERISTIC, 0)
+            } else {
+                blePsFtpClient.processServiceDataWritten(RFC77_PFTP_MTU_CHARACTERISTIC, 0)
+            }
         }
         every { mockGattTxInterface.gattClientRequestStopScanning() } returns Unit
         every { mockGattTxInterface.gattClientResumeScanning() } returns Unit
