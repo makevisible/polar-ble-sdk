@@ -2,6 +2,104 @@ import Foundation
 import CoreBluetooth
 import Combine
 
+private final class PsFtpContinuation<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Value, Error>?
+
+    init(_ continuation: CheckedContinuation<Value, Error>) {
+        self.continuation = continuation
+    }
+
+    func resume(returning value: Value) {
+        resolve { $0.resume(returning: value) }
+    }
+
+    func resume(throwing error: Error) {
+        resolve { $0.resume(throwing: error) }
+    }
+
+    private func resolve(_ action: (CheckedContinuation<Value, Error>) -> Void) {
+        lock.lock()
+        let continuation = self.continuation
+        self.continuation = nil
+        lock.unlock()
+        if let continuation {
+            action(continuation)
+        }
+    }
+}
+
+private final class PsFtpStreamContinuation<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: AsyncThrowingStream<Value, Error>.Continuation?
+
+    init(_ continuation: AsyncThrowingStream<Value, Error>.Continuation) {
+        self.continuation = continuation
+    }
+
+    func yield(_ value: Value) {
+        lock.lock()
+        let continuation = self.continuation
+        lock.unlock()
+        continuation?.yield(value)
+    }
+
+    func finish(throwing error: Error? = nil) {
+        lock.lock()
+        let continuation = self.continuation
+        self.continuation = nil
+        lock.unlock()
+        continuation?.finish(throwing: error)
+    }
+}
+
+private final class PsFtpReadySubscription: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Error>?
+    private var cancellable: AnyCancellable?
+    private var result: Result<Void, Error>?
+
+    func setContinuation(_ continuation: CheckedContinuation<Void, Error>) -> Bool {
+        lock.lock()
+        if let result {
+            lock.unlock()
+            continuation.resume(with: result)
+            return false
+        }
+        self.continuation = continuation
+        lock.unlock()
+        return true
+    }
+
+    func setCancellable(_ cancellable: AnyCancellable) {
+        lock.lock()
+        let shouldCancel = result != nil
+        if !shouldCancel {
+            self.cancellable = cancellable
+        }
+        lock.unlock()
+        if shouldCancel {
+            cancellable.cancel()
+        }
+    }
+
+    func finish(_ result: Result<Void, Error>) {
+        lock.lock()
+        guard self.result == nil else {
+            lock.unlock()
+            return
+        }
+        self.result = result
+        let cancellable = self.cancellable
+        self.cancellable = nil
+        let continuation = self.continuation
+        self.continuation = nil
+        lock.unlock()
+
+        cancellable?.cancel()
+        continuation?.resume(with: result)
+    }
+}
 
 public protocol BlePsFtpProgressCallback: AnyObject {
     func onProgressUpdate(bytesReceived: Int)
@@ -19,6 +117,7 @@ open class BlePsFtpClient: BleGattClientBase, @unchecked Sendable {
     public var PROTOCOL_TIMEOUT = TimeInterval(90)
     
     private let PROTOCOL_TIMEOUT_EXTENDED = TimeInterval(900)
+    private let CANCELLATION_CHECK_INTERVAL = TimeInterval(0.1)
     private let extendedWriteTimeoutFilePaths: [String] = ["/SYNCPART.TGZ"]
     
     internal var progressCallback: BlePsFtpProgressCallback?
@@ -59,7 +158,8 @@ open class BlePsFtpClient: BleGattClientBase, @unchecked Sendable {
     }()
     
     let currentOperationWrite = AtomicBoolean(initialValue: false)
-    
+    private let isDisconnected = AtomicBoolean(initialValue: false)
+
     public init(gattServiceTransmitter: BleAttributeTransportProtocol){
         super.init(serviceUuid: BlePsFtpClient.PSFTP_SERVICE, gattServiceTransmitter: gattServiceTransmitter)
         BleLogger.trace("PS-FTP init")
@@ -78,6 +178,7 @@ open class BlePsFtpClient: BleGattClientBase, @unchecked Sendable {
     // from base
     override public func disconnected() {
         super.disconnected()
+        isDisconnected.set(true)
         BleLogger.trace("PS-FTP reset ")
         currentOperationWrite.set(false)
         mtuOperationQueue.cancelAllOperations()
@@ -148,12 +249,28 @@ open class BlePsFtpClient: BleGattClientBase, @unchecked Sendable {
     
     func waitPacketsWritten(_ written: AtomicInteger, canceled: BlockOperation, count: Int, timeout: TimeInterval) throws {
         BleLogger.trace("waitPacketsWritten started with count: \(count), timeout: \(timeout) seconds")
-        while written.get() < count {
-            BleLogger.trace("Current written: \(written.get()), Target count: \(count)")
-            try written.checkAndWait(count, secs: timeout, canceled: canceled, canceledError: BlePsFtpException.operationCanceled, timeoutCall: {
+        let deadline = Date().addingTimeInterval(timeout)
+        var acknowledgedCount = written.get()
+        while acknowledgedCount < count {
+            BleLogger.trace("Current written: \(acknowledgedCount), Target count: \(count)")
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else {
                 BleLogger.trace("PS-FTP operation timeout occurred after \(timeout) seconds")
-            })
-            if !(gattServiceTransmitter?.isConnected() ?? false) {
+                throw AtomicIntegerException.waitTimeout
+            }
+            do {
+                try written.checkAndWait(
+                    count,
+                    secs: min(remaining, CANCELLATION_CHECK_INTERVAL),
+                    canceled: canceled,
+                    canceledError: BlePsFtpException.operationCanceled,
+                    timeoutCall: {}
+                )
+            } catch AtomicIntegerException.waitTimeout {
+                continue
+            }
+            acknowledgedCount = written.get()
+            if !(gattServiceTransmitter?.isConnected() ?? false) && written.get() < count {
                 BleLogger.error("Connection lost during packet write operation")
                 throw BleGattException.gattDisconnected
             }
@@ -167,12 +284,13 @@ open class BlePsFtpClient: BleGattClientBase, @unchecked Sendable {
         var frameStatus=0
         var next=0
         let sequenceNumber = BlePsFtpUtility.BlePsFtpRfc76SequenceNumber()
+        var packetLossDetected = false
         repeat{
             var packet: [Data:Int]!
             if self.gattServiceTransmitter?.isConnected() ?? false {
                 BleLogger.trace("Device is connected, attempting to poll input queue")
                 do{
-                    packet = try inputQueue.poll(PROTOCOL_TIMEOUT, canceled: canceled, cancelError: BlePsFtpException.operationCanceled)
+                    packet = try pollResponse(inputQueue, canceled: canceled, timeout: timeout)
                     BleLogger.trace("Polled packet with size: \(packet.first?.0.count ?? 0) bytes, error code: \(packet.first?.1 ?? -1)")
                 } catch let error {
                     BleLogger.error("Polling input queue failed: \(error.localizedDescription)")
@@ -187,7 +305,8 @@ open class BlePsFtpClient: BleGattClientBase, @unchecked Sendable {
                 BleLogger.trace("Processed RFC76 message frame, sequence number: \(response.sequenceNumber), status: \(response.status)")
                 if response.sequenceNumber != sequenceNumber.getSeq() {
                     BleLogger.error("Sequence number mismatch: expected \(sequenceNumber.getSeq()), got \(response.sequenceNumber)")
-                    if response.status == BlePsFtpUtility.RFC76_STATUS_MORE {
+                    if response.status == BlePsFtpUtility.RFC76_STATUS_MORE && !packetLossDetected {
+                        packetLossDetected = true
                         do {
                             try self.sendMtuCancelPacket(canceled: canceled)
                             BleLogger.trace("MTU cancel packet sent successfully")
@@ -195,7 +314,6 @@ open class BlePsFtpClient: BleGattClientBase, @unchecked Sendable {
                             BleLogger.error("Failed to send MTU cancel packet: \(error)")
                         }
                     }
-                    throw BlePsFtpException.responseError(errorCode:BlePsFtpUtility.PFTP_AIR_PACKET_LOST_ERROR)
                 }
                 sequenceNumber.increment()
                 frameStatus = response.status
@@ -228,10 +346,35 @@ open class BlePsFtpClient: BleGattClientBase, @unchecked Sendable {
                 throw BlePsFtpException.responseError(errorCode: packet.first!.1)
             }
         } while frameStatus == BlePsFtpUtility.RFC76_STATUS_MORE
+        if packetLossDetected {
+            BleLogger.trace("RFC76 message has completed and packet loss detected, reporting as an error")
+            throw BlePsFtpException.responseError(errorCode: BlePsFtpUtility.PFTP_AIR_PACKET_LOST_ERROR)
+        }
         BleLogger.trace("RFC76 message has read successfully")
         return 0
     }
-    
+
+    private func pollResponse(
+        _ inputQueue: AtomicList<[Data: Int]>,
+        canceled: BlockOperation,
+        timeout: TimeInterval
+    ) throws -> [Data: Int] {
+        let deadline = Date().addingTimeInterval(timeout)
+        while true {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { throw AtomicListException.waitTimeout }
+            do {
+                return try inputQueue.poll(
+                    min(remaining, CANCELLATION_CHECK_INTERVAL),
+                    canceled: canceled,
+                    cancelError: BlePsFtpException.operationCanceled
+                )
+            } catch AtomicListException.waitTimeout {
+                continue
+            }
+        }
+    }
+
     fileprivate func handleResponseError(_ packet: [Data : Int]!, error: Error) throws {
         if(mtuNotificationEnabled.get() != ATT_NOTIFY_OR_INDICATE_ON){
             throw BleGattException.gattDisconnected
@@ -279,51 +422,46 @@ open class BlePsFtpClient: BleGattClientBase, @unchecked Sendable {
         throw BlePsFtpException.operationCanceled
     }
     
-    fileprivate func transmitNotificationPacket(_ packet: Data, response: Bool, canceled: BlockOperation) throws {
+    fileprivate func transmitNotificationPacket(_ packet: Data, canceled: BlockOperation, response: Bool) throws {
         if let transport = self.gattServiceTransmitter {
             try transport.transmitMessage(self, serviceUuid: BlePsFtpClient.PSFTP_SERVICE, characteristicUuid: BlePsFtpClient.PSFTP_H2D_NOTIFICATION_CHARACTERISTIC, packet: packet, withResponse: response)
             BleLogger.trace_hex("H2D send ", data: packet)
-            // Visible fork: takes the caller's BlockOperation (was a throwaway one) so
-            // consumer cancellation can actually interrupt this wait.
             try self.waitPacketsWritten(self.notificationPacketsWritten, canceled: canceled, count: 1, timeout: PROTOCOL_TIMEOUT)
             return
         }
         throw BleGattException.gattTransportNotAvailable
     }
     
-    /// Guards a continuation so it's resumed at most once even when its own completion
-    /// races a Task cancellation — including the case where onCancel fires before the
-    /// underlying BlockOperation ever starts (queued-not-started, or cancelAllOperations()
-    /// on disconnect), which would otherwise leave the continuation unresumed forever.
-    private final class ContinuationOnce<T>: @unchecked Sendable {
-        private let lock = NSLock()
-        private var continuation: CheckedContinuation<T, Error>?
-
-        init(_ continuation: CheckedContinuation<T, Error>) {
-            self.continuation = continuation
-        }
-
-        func resume(with result: Result<T, Error>) {
-            lock.lock()
-            let cont = continuation
-            continuation = nil
-            lock.unlock()
-            switch result {
-            case .success(let value): cont?.resume(returning: value)
-            case .failure(let error): cont?.resume(throwing: error)
-            }
-        }
-    }
-
     // api
-
+    
     /// isBusy
     ///
     /// - Returns: true if any mtu or notification operations are queued for execute.
     public func isBusy() -> Bool {
         return mtuOperationQueue.operationCount != 0 || sendNotificationOperationQueue.operationCount != 0
     }
-    
+
+    private func beginOperation() {
+        if gattServiceTransmitter?.isConnected() == true {
+            isDisconnected.set(false)
+        }
+    }
+
+    private func cancellationError() -> Error {
+        if isDisconnected.get() || !(gattServiceTransmitter?.isConnected() ?? false) {
+            return BleGattException.gattDisconnected
+        }
+        return BlePsFtpException.operationCanceled
+    }
+
+    private func cancelOperation(_ operation: BlockOperation) {
+        operation.cancel()
+        packetsWritten.signal()
+        notificationPacketsWritten.signal()
+        mtuInputQueue.removeAll()
+        notificationInputQueue.removeAll()
+    }
+
     /// Sends a single request to device. Suspends until a full response is received.
     /// - Parameter header: protocol buffer encoded request PbPFtpOperation
     /// - Returns: response data
@@ -341,74 +479,68 @@ open class BlePsFtpClient: BleGattClientBase, @unchecked Sendable {
         } else if self.progressCallback != nil {
             shouldClearProgressCallback = false
         }
+
         let block = BlockOperation()
-        var resumeOnce: ContinuationOnce<NSData>?
-        // Visible fork: withTaskCancellationHandler so consumer cancellation cancels the
-        // BlockOperation and wakes whichever condition it may already be blocked on
-        // (cancelling a BlockOperation alone never wakes an NSCondition wait). onCancel also
-        // resumes via ContinuationOnce — if it fires before the queue ever starts the block
-        // (queued-not-started, or cancelAllOperations() on disconnect), NSOperationQueue skips
-        // the execution block entirely and nothing else would ever resume the continuation.
         return try await withTaskCancellationHandler(operation: {
-            // Visible fork: if the task is already cancelled, onCancel has fired before
-            // resumeOnce was assigned; bail out here instead of enqueueing a cancelled
-            // block whose continuation nothing would ever resume.
-            if Task.isCancelled { throw CancellationError() }
-            return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<NSData, Error>) in
-                let once = ContinuationOnce<NSData>(continuation)
-                resumeOnce = once
-                block.addExecutionBlock { [unowned self, weak block] in
-                    BleLogger.trace("PS-FTP new request operation")
-                    self.gattServiceTransmitter?.attributeOperationStarted()
-                    defer { self.gattServiceTransmitter?.attributeOperationFinished() }
-                    if !(block?.isCancelled ?? true) {
-                        self.resetMtuPipe()
-                        let totalStream = BlePsFtpUtility.makeCompleteMessageStream(header as Data, type: BlePsFtpUtility.MessageType.request, id: 0)
-                        let sequenceNumber = BlePsFtpUtility.BlePsFtpRfc76SequenceNumber()
-                        totalStream.open()
-                        defer { totalStream.close() }
-                        var anySend = false
-                        do {
-                            let requs = BlePsFtpUtility.buildRfc76MessageFrameAll(totalStream, mtuSize: self.mtuSize, sequenceNumber: sequenceNumber)
-                            for packet in requs {
-                                try self.transmitMtuPacket(packet, canceled: block ?? BlockOperation(), response: true, timeout: self.PROTOCOL_TIMEOUT)
-                                anySend = true
-                            }
-                            let outputStream = NSMutableData()
-                            let error = try self.readResponse(outputStream, inputQueue: self.mtuInputQueue, canceled: block ?? BlockOperation(), timeout: self.PROTOCOL_TIMEOUT)
-                            if shouldClearProgressCallback { self.progressCallback = nil }
-                            switch error {
-                            case 0:
-                                once.resume(with: .success(outputStream))
-                            default:
-                                once.resume(with: .failure(BlePsFtpException.responseError(errorCode: error)))
-                            }
-                        } catch let error {
-                            self.logPsFtpError("PS-FTP request interrupted", error)
-                            if shouldClearProgressCallback { self.progressCallback = nil }
-                            self.mtuInputQueue.removeAll()
-                            if !(self.gattServiceTransmitter?.isConnected() ?? false) {
-                                once.resume(with: .failure(BleGattException.gattDisconnected))
-                            } else {
-                                if block?.isCancelled ?? true {
-                                    do { if anySend { try self.sendMtuCancelPacket(canceled: block ?? BlockOperation()) } } catch { BleLogger.error("Stream cancelation failed") }
-                                }
-                                once.resume(with: .failure(error))
-                            }
-                        }
-                    } else {
-                        if shouldClearProgressCallback { self.progressCallback = nil }
-                        once.resume(with: .failure(BlePsFtpException.operationCanceled))
-                    }
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<NSData, Error>) in
+            let result = PsFtpContinuation(continuation)
+            block.completionBlock = { [weak self, weak block] in
+                guard block?.isCancelled == true else { return }
+                result.resume(throwing: self?.cancellationError() ?? BlePsFtpException.operationCanceled)
+            }
+            block.addExecutionBlock { [weak self, weak block] in
+                guard let self = self else {
+                    result.resume(throwing: BlePsFtpException.operationCanceled)
+                    return
                 }
-                self.mtuOperationQueue.addOperation(block)
+                self.beginOperation()
+                BleLogger.trace("PS-FTP new request operation")
+                self.gattServiceTransmitter?.attributeOperationStarted()
+                defer { self.gattServiceTransmitter?.attributeOperationFinished() }
+                if !(block?.isCancelled ?? true) {
+                    self.resetMtuPipe()
+                    let totalStream = BlePsFtpUtility.makeCompleteMessageStream(header as Data, type: BlePsFtpUtility.MessageType.request, id: 0)
+                    let sequenceNumber = BlePsFtpUtility.BlePsFtpRfc76SequenceNumber()
+                    totalStream.open()
+                    defer { totalStream.close() }
+                    var anySend = false
+                    do {
+                        let requs = BlePsFtpUtility.buildRfc76MessageFrameAll(totalStream, mtuSize: self.mtuSize, sequenceNumber: sequenceNumber)
+                        for packet in requs {
+                            try self.transmitMtuPacket(packet, canceled: block ?? BlockOperation(), response: true, timeout: self.PROTOCOL_TIMEOUT)
+                            anySend = true
+                        }
+                        let outputStream = NSMutableData()
+                        let error = try self.readResponse(outputStream, inputQueue: self.mtuInputQueue, canceled: block ?? BlockOperation(), timeout: self.PROTOCOL_TIMEOUT)
+                        if shouldClearProgressCallback { self.progressCallback = nil }
+                        switch error {
+                        case 0:
+                            result.resume(returning: outputStream)
+                        default:
+                            result.resume(throwing: BlePsFtpException.responseError(errorCode: error))
+                        }
+                    } catch let error {
+                        self.logPsFtpError("PS-FTP request interrupted", error)
+                        if shouldClearProgressCallback { self.progressCallback = nil }
+                        self.mtuInputQueue.removeAll()
+                        if !(self.gattServiceTransmitter?.isConnected() ?? false) {
+                            result.resume(throwing: BleGattException.gattDisconnected)
+                        } else {
+                            if block?.isCancelled ?? true {
+                                do { if anySend { try self.sendMtuCancelPacket(canceled: block ?? BlockOperation()) } } catch { BleLogger.error("Stream cancelation failed") }
+                            }
+                            result.resume(throwing: error)
+                        }
+                    }
+                } else {
+                    if shouldClearProgressCallback { self.progressCallback = nil }
+                    result.resume(throwing: self.cancellationError())
+                }
+            }
+            self.mtuOperationQueue.addOperation(block)
             }
         }, onCancel: { [weak self] in
-            BleLogger.trace("PS-FTP request cancelled by consumer")
-            block.cancel()
-            self?.packetsWritten.signal()
-            self?.mtuInputQueue.signal()
-            resumeOnce?.resume(with: .failure(BlePsFtpException.operationCanceled))
+            self?.cancelOperation(block)
         })
     }
     
@@ -436,17 +568,18 @@ open class BlePsFtpClient: BleGattClientBase, @unchecked Sendable {
 
         return AsyncThrowingStream<UInt, Error> { cont in
             let block = BlockOperation()
-            // Visible fork: without this, cancelling the stream's consumer never cancels
-            // the BlockOperation nor wakes whichever condition it may be blocked on.
-            cont.onTermination = { [weak self] reason in
-                if case .cancelled = reason {
-                    BleLogger.trace("PS-FTP write stream cancelled by consumer")
-                }
-                block.cancel()
-                self?.packetsWritten.signal()
-                self?.mtuInputQueue.signal()
+            let result = PsFtpStreamContinuation(cont)
+            cont.onTermination = { [weak self] _ in self?.cancelOperation(block) }
+            block.completionBlock = { [weak self, weak block] in
+                guard block?.isCancelled == true else { return }
+                result.finish(throwing: self?.cancellationError() ?? BlePsFtpException.operationCanceled)
             }
-            block.addExecutionBlock { [unowned self, weak block] in
+            block.addExecutionBlock { [weak self, weak block] in
+                guard let self = self else {
+                    result.finish(throwing: BlePsFtpException.operationCanceled)
+                    return
+                }
+                self.beginOperation()
                 BleLogger.trace("PS-FTP new write operation")
                 self.gattServiceTransmitter?.attributeOperationStarted()
                 defer {
@@ -479,7 +612,7 @@ open class BlePsFtpClient: BleGattClientBase, @unchecked Sendable {
                                 response = (pCounter % UInt64(self.packetChunks.get())) == 0
                             }
                             if next == 0 {
-                                try self.transmitMtuPacket(packet, canceled: BlockOperation(), response: response, timeout: timeout)
+                                try self.transmitMtuPacket(packet, canceled: block ?? BlockOperation(), response: response, timeout: timeout)
                                 BleLogger.trace("Transmitted first MTU packet with size: \(packet.count) bytes")
                             } else {
                                 try self.transmitMtuPacket(packet, canceled: block ?? BlockOperation(), response: response, timeout: timeout)
@@ -496,9 +629,9 @@ open class BlePsFtpClient: BleGattClientBase, @unchecked Sendable {
                                     BleLogger.trace("Frame sending interrupted by device!")
                                     let resp = try BlePsFtpUtility.processRfc76MessageFrame((cancelPacket.first?.0)!)
                                     if resp.status == BlePsFtpUtility.RFC76_STATUS_ERROR_OR_RESPONSE, let errorCode = resp.error {
-                                        cont.finish(throwing: BlePsFtpException.responseError(errorCode: errorCode))
+                                        result.finish(throwing: BlePsFtpException.responseError(errorCode: errorCode))
                                     } else {
-                                        cont.finish(throwing: BlePsFtpException.protocolError)
+                                        result.finish(throwing: BlePsFtpException.protocolError)
                                     }
                                     return
                                 } catch {
@@ -506,11 +639,11 @@ open class BlePsFtpClient: BleGattClientBase, @unchecked Sendable {
                                     BleLogger.trace("No interruption from device: \(error)")
                                 }
                             }
-                            cont.yield(UInt(transferred))
+                            result.yield(UInt(transferred))
                         } catch let error {
                             self.logPsFtpError("PS-FTP write interrupted", error)
                             if !(self.gattServiceTransmitter?.isConnected() ?? false) {
-                                cont.finish(throwing: BleGattException.gattDisconnected)
+                                result.finish(throwing: BleGattException.gattDisconnected)
                             } else {
                                 if block?.isCancelled ?? true {
                                     if (error is AtomicIntegerException) && (error as! AtomicIntegerException) == .waitTimeout {
@@ -519,7 +652,7 @@ open class BlePsFtpClient: BleGattClientBase, @unchecked Sendable {
                                         do { try self.sendMtuCancelPacket(canceled: block ?? BlockOperation()) } catch { BleLogger.error("Stream cancelation failed") }
                                     }
                                 }
-                                cont.finish(throwing: error)
+                                result.finish(throwing: error)
                             }
                             return
                         }
@@ -528,14 +661,14 @@ open class BlePsFtpClient: BleGattClientBase, @unchecked Sendable {
                     do {
                         let error = try self.readResponse(output, inputQueue: self.mtuInputQueue, canceled: block ?? BlockOperation(), timeout: timeout)
                         switch error {
-                        case 0:  cont.finish()
-                        default: cont.finish(throwing: BlePsFtpException.responseError(errorCode: error))
+                        case 0:  result.finish()
+                        default: result.finish(throwing: BlePsFtpException.responseError(errorCode: error))
                         }
                     } catch let error {
-                        cont.finish(throwing: error)
+                        result.finish(throwing: error)
                     }
                 } else {
-                    cont.finish(throwing: BlePsFtpException.operationCanceled)
+                    result.finish(throwing: self.cancellationError())
                 }
             }
             self.mtuOperationQueue.addOperation(block)
@@ -564,70 +697,61 @@ open class BlePsFtpClient: BleGattClientBase, @unchecked Sendable {
     open func query(_ id: Int, parameters: NSData?) async throws -> NSData {
         let parametersData: Data? = parameters.map { Data(referencing: $0) }
         let block = BlockOperation()
-        var resumeOnce: ContinuationOnce<NSData>?
-        // Visible fork: withTaskCancellationHandler so consumer cancellation cancels the
-        // BlockOperation and wakes the response wait (transmit itself is intentionally
-        // left uncancelable above — see the comment on transmitMtuPacket below). onCancel also
-        // resumes via ContinuationOnce — if it fires before the queue ever starts the block,
-        // NSOperationQueue skips the execution block entirely and nothing else resumes it.
         return try await withTaskCancellationHandler(operation: {
-            // Visible fork: if the task is already cancelled, onCancel has fired before
-            // resumeOnce was assigned; bail out here instead of enqueueing a cancelled
-            // block whose continuation nothing would ever resume.
-            if Task.isCancelled { throw CancellationError() }
-            return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<NSData, Error>) in
-                let once = ContinuationOnce<NSData>(continuation)
-                resumeOnce = once
-                block.addExecutionBlock { [unowned self, weak block] in
-                    BleLogger.trace("PS-FTP new query operation started for ID: \(id)")
-                    defer { self.mtuInputQueue.removeAll() }
-                    if !(block?.isCancelled ?? true) {
-                        self.mtuInputQueue.removeAll()
-                        let totalStream = BlePsFtpUtility.makeCompleteMessageStream(parametersData, type: BlePsFtpUtility.MessageType.query, id: id)
-                        totalStream.open()
-                        defer { totalStream.close() }
-                        do {
-                            let sequenceNumber = BlePsFtpUtility.BlePsFtpRfc76SequenceNumber()
-                            let requs = BlePsFtpUtility.buildRfc76MessageFrameAll(totalStream, mtuSize: self.mtuSize, sequenceNumber: sequenceNumber)
-                            for packet in requs {
-                                /* Passing a new BlockOperation() to transmitMtuPacket since query packets should not be canceled by the enclosing block's
-                                 cancellation, as the device is expected to respond to all query packets even if the operation is canceled midway. Cancellation
-                                 of the query operation will be handled by canceling the response waiting, and optionally sending a cancel packet if the error
-                                 is not a timeout. */
-                                try self.transmitMtuPacket(packet, canceled: BlockOperation(), response: true, timeout: self.PROTOCOL_TIMEOUT)
-                            }
-                            let outputStream = NSMutableData()
-                            let error = try self.readResponse(outputStream, inputQueue: self.mtuInputQueue, canceled: block ?? BlockOperation(), timeout: self.PROTOCOL_TIMEOUT)
-                            switch error {
-                            case 0:  once.resume(with: .success(outputStream))
-                            default: once.resume(with: .failure(BlePsFtpException.responseError(errorCode: error)))
-                            }
-                        } catch let error {
-                            self.logPsFtpError("PS-FTP query failed for ID=\(id)", error)
-                            if !(self.gattServiceTransmitter?.isConnected() ?? false) {
-                                once.resume(with: .failure(BleGattException.gattDisconnected))
-                            } else {
-                                if block?.isCancelled ?? false {
-                                    if (error is AtomicIntegerException) && (error as! AtomicIntegerException) == .waitTimeout {
-                                        BleLogger.error("PS-FTP query timed out, no cancel packet sent for ID: \(id)")
-                                    } else {
-                                        do { try self.sendMtuCancelPacket(canceled: block ?? BlockOperation()) } catch { BleLogger.error("Stream cancellation failed") }
-                                    }
-                                }
-                                once.resume(with: .failure(error))
-                            }
-                        }
-                    } else {
-                        once.resume(with: .failure(BlePsFtpException.operationCanceled))
-                    }
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<NSData, Error>) in
+            let result = PsFtpContinuation(continuation)
+            block.completionBlock = { [weak self, weak block] in
+                guard block?.isCancelled == true else { return }
+                result.resume(throwing: self?.cancellationError() ?? BlePsFtpException.operationCanceled)
+            }
+            block.addExecutionBlock { [weak self, weak block] in
+                guard let self = self else {
+                    result.resume(throwing: BlePsFtpException.operationCanceled)
+                    return
                 }
-                self.mtuOperationQueue.addOperation(block)
+                self.beginOperation()
+                BleLogger.trace("PS-FTP new query operation started for ID: \(id)")
+                defer { self.mtuInputQueue.removeAll() }
+                if !(block?.isCancelled ?? true) {
+                    self.mtuInputQueue.removeAll()
+                    let totalStream = BlePsFtpUtility.makeCompleteMessageStream(parametersData, type: BlePsFtpUtility.MessageType.query, id: id)
+                    totalStream.open()
+                    defer { totalStream.close() }
+                    do {
+                        let sequenceNumber = BlePsFtpUtility.BlePsFtpRfc76SequenceNumber()
+                        let requs = BlePsFtpUtility.buildRfc76MessageFrameAll(totalStream, mtuSize: self.mtuSize, sequenceNumber: sequenceNumber)
+                        for packet in requs {
+                            try self.transmitMtuPacket(packet, canceled: block ?? BlockOperation(), response: true, timeout: self.PROTOCOL_TIMEOUT)
+                        }
+                        let outputStream = NSMutableData()
+                        let error = try self.readResponse(outputStream, inputQueue: self.mtuInputQueue, canceled: block ?? BlockOperation(), timeout: self.PROTOCOL_TIMEOUT)
+                        switch error {
+                        case 0:  result.resume(returning: outputStream)
+                        default: result.resume(throwing: BlePsFtpException.responseError(errorCode: error))
+                        }
+                    } catch let error {
+                        self.logPsFtpError("PS-FTP query failed for ID=\(id)", error)
+                        if !(self.gattServiceTransmitter?.isConnected() ?? false) {
+                            result.resume(throwing: BleGattException.gattDisconnected)
+                        } else {
+                            if block?.isCancelled ?? false {
+                                if (error is AtomicIntegerException) && (error as! AtomicIntegerException) == .waitTimeout {
+                                    BleLogger.error("PS-FTP query timed out, no cancel packet sent for ID: \(id)")
+                                } else {
+                                    do { try self.sendMtuCancelPacket(canceled: block ?? BlockOperation()) } catch { BleLogger.error("Stream cancellation failed") }
+                                }
+                            }
+                            result.resume(throwing: error)
+                        }
+                    }
+                } else {
+                    result.resume(throwing: self.cancellationError())
+                }
+            }
+            self.mtuOperationQueue.addOperation(block)
             }
         }, onCancel: { [weak self] in
-            BleLogger.trace("PS-FTP query cancelled by consumer")
-            block.cancel()
-            self?.mtuInputQueue.signal()
-            resumeOnce?.resume(with: .failure(BlePsFtpException.operationCanceled))
+            self?.cancelOperation(block)
         })
     }
     
@@ -638,48 +762,43 @@ open class BlePsFtpClient: BleGattClientBase, @unchecked Sendable {
     open func sendNotification(_ id: Int, parameters: NSData?) async throws {
         let parametersData: Data? = parameters.map { Data(referencing: $0) }
         let block = BlockOperation()
-        var resumeOnce: ContinuationOnce<Void>?
-        // Visible fork: withTaskCancellationHandler so consumer cancellation cancels the
-        // BlockOperation and wakes the write-ack wait it may already be blocked on. onCancel
-        // also resumes via ContinuationOnce — if it fires before the queue ever starts the
-        // block, NSOperationQueue skips the execution block entirely and nothing else
-        // resumes it.
         try await withTaskCancellationHandler(operation: {
-            // Visible fork: if the task is already cancelled, onCancel has fired before
-            // resumeOnce was assigned; bail out here instead of enqueueing a cancelled
-            // block whose continuation nothing would ever resume.
-            if Task.isCancelled { throw CancellationError() }
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                let once = ContinuationOnce<Void>(continuation)
-                resumeOnce = once
-                block.addExecutionBlock { [unowned self, weak block] in
-                    BleLogger.trace("PS-FTP new notification operation started for ID: \(id)")
-                    if !(block?.isCancelled ?? true) {
-                        let totalStream = BlePsFtpUtility.makeCompleteMessageStream(parametersData, type: BlePsFtpUtility.MessageType.notification, id: id)
-                        totalStream.open()
-                        defer { totalStream.close() }
-                        self.notificationPacketsWritten.set(0)
-                        do {
-                            self.notificationPacketsWritten.set(0)
-                            let sequenceNumber = BlePsFtpUtility.BlePsFtpRfc76SequenceNumber()
-                            let requs = BlePsFtpUtility.buildRfc76MessageFrameAll(totalStream, mtuSize: self.mtuSize, sequenceNumber: sequenceNumber)
-                            for packet in requs { try self.transmitNotificationPacket(packet, response: true, canceled: block ?? BlockOperation()) }
-                            once.resume(with: .success(()))
-                        } catch let error {
-                            BleLogger.error("PS-FTP notification send interrupted error for ID: \(id) - \(error)")
-                            once.resume(with: .failure(error))
-                        }
-                    } else {
-                        once.resume(with: .failure(BlePsFtpException.operationCanceled))
-                    }
+            let result = PsFtpContinuation(continuation)
+            block.completionBlock = { [weak self, weak block] in
+                guard block?.isCancelled == true else { return }
+                result.resume(throwing: self?.cancellationError() ?? BlePsFtpException.operationCanceled)
+            }
+            block.addExecutionBlock { [weak self, weak block] in
+                guard let self = self else {
+                    result.resume(throwing: BlePsFtpException.operationCanceled)
+                    return
                 }
-                self.sendNotificationOperationQueue.addOperation(block)
+                self.beginOperation()
+                BleLogger.trace("PS-FTP new notification operation started for ID: \(id)")
+                if !(block?.isCancelled ?? true) {
+                    let totalStream = BlePsFtpUtility.makeCompleteMessageStream(parametersData, type: BlePsFtpUtility.MessageType.notification, id: id)
+                    totalStream.open()
+                    defer { totalStream.close() }
+                    self.notificationPacketsWritten.set(0)
+                    do {
+                        self.notificationPacketsWritten.set(0)
+                        let sequenceNumber = BlePsFtpUtility.BlePsFtpRfc76SequenceNumber()
+                        let requs = BlePsFtpUtility.buildRfc76MessageFrameAll(totalStream, mtuSize: self.mtuSize, sequenceNumber: sequenceNumber)
+                        for packet in requs { try self.transmitNotificationPacket(packet, canceled: block ?? BlockOperation(), response: true) }
+                        result.resume(returning: ())
+                    } catch let error {
+                        BleLogger.error("PS-FTP notification send interrupted error for ID: \(id) - \(error)")
+                        result.resume(throwing: error)
+                    }
+                } else {
+                    result.resume(throwing: self.cancellationError())
+                }
+            }
+            self.sendNotificationOperationQueue.addOperation(block)
             }
         }, onCancel: { [weak self] in
-            BleLogger.trace("PS-FTP send notification cancelled by consumer")
-            block.cancel()
-            self?.notificationPacketsWritten.signal()
-            resumeOnce?.resume(with: .failure(BlePsFtpException.operationCanceled))
+            self?.cancelOperation(block)
         })
     }
     
@@ -716,7 +835,8 @@ open class BlePsFtpClient: BleGattClientBase, @unchecked Sendable {
         subscriberLock.unlock()
 
         let block = BlockOperation()
-        block.addExecutionBlock { [unowned self, weak block] in
+        block.addExecutionBlock { [weak self, weak block] in
+            guard let self = self else { return }
             BleLogger.trace("PS-FTP notification broadcast loop started")
             defer {
                 self.subscriberLock.lock()
@@ -793,30 +913,27 @@ open class BlePsFtpClient: BleGattClientBase, @unchecked Sendable {
     }
 
     public func waitPsFtpReady(_ checkConnection: Bool) async throws {
-        var cancellable: AnyCancellable?
-        var resumeOnce: ContinuationOnce<Void>?
-        // Visible fork: withTaskCancellationHandler so a cancelled caller doesn't wait for
-        // clientReady() to resolve on its own (device connect / notification enable).
-        // ContinuationOnce guards against onCancel racing the Combine completion.
+        let subscription = PsFtpReadySubscription()
         try await withTaskCancellationHandler(operation: {
-            if Task.isCancelled { throw CancellationError() }
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                let once = ContinuationOnce<Void>(continuation)
-                resumeOnce = once
-                cancellable = clientReady(checkConnection)
+                guard subscription.setContinuation(continuation) else { return }
+                guard !Task.isCancelled else {
+                    subscription.finish(.failure(CancellationError()))
+                    return
+                }
+                let cancellable = clientReady(checkConnection)
                     .sink(receiveCompletion: { completion in
                         switch completion {
-                        case .finished: once.resume(with: .success(()))
-                        case .failure(let error): once.resume(with: .failure(error))
+                        case .finished: subscription.finish(.success(()))
+                        case .failure(let error): subscription.finish(.failure(error))
                         }
                     }, receiveValue: { _ in })
+                subscription.setCancellable(cancellable)
             }
         }, onCancel: {
-            BleLogger.trace("PS-FTP waitPsFtpReady cancelled by consumer")
-            resumeOnce?.resume(with: .failure(CancellationError()))
-            cancellable?.cancel()
+            BleLogger.trace("PS-FTP ready wait cancelled by consumer")
+            subscription.finish(.failure(CancellationError()))
         })
-        cancellable?.cancel()
     }
 
     public override func clientReady(_ checkConnection: Bool) -> AnyPublisher<Never, Error> {

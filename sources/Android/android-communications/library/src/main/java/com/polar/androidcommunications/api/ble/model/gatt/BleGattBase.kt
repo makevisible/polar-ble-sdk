@@ -345,9 +345,8 @@ abstract class BleGattBase {
      * @throws BleCharacteristicNotFound if the characteristic is not registered
      */
     suspend fun waitNotificationEnabled(uuid: UUID, checkConnection: Boolean, timeoutMs: Long) = runInterruptible(Dispatchers.IO) {
-        // Visible fork: runInterruptible so consumer cancellation interrupts this thread
-        // instead of leaving every waitNotificationEnabled caller (PS-FTP, PMD, PFC, RSC, PSD)
-        // blocked until the timeout on a characteristic that never gets enabled.
+        // Consumer cancellation must interrupt this blocking wait rather than retaining callers
+        // until the characteristic-notification timeout expires.
         val integer = getNotificationAtomicInteger(uuid)
             ?: throw BleCharacteristicNotFound()
 
@@ -371,8 +370,6 @@ abstract class BleGattBase {
                                 (integer as Object).wait()
                             }
                         } catch (ex: InterruptedException) {
-                            // Visible fork: distinct log line so field diagnostics show
-                            // consumer cancellation of the notification-enable wait.
                             d(TAG, "waitNotificationEnabled interrupted (cancelled) for $uuid")
                             throw ex
                         }
