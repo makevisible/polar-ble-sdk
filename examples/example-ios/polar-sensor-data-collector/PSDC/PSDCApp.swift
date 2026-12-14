@@ -2,17 +2,24 @@
 
 import SwiftUI
 import UserNotifications
+import PolarBleSdk
 
 @MainActor
 class AppState: ObservableObject {
+    static let automaticHrKey = "automatic_hr_notifications"
+    let activeAutomaticHr: Bool
     @Published var bleDeviceManager: PolarBleDeviceManager
     @Published var bleSdkManager: PolarBleSdkManager
 
-    init() {
+    init(api: PolarBleApi? = nil, defaults: UserDefaults = .standard) {
+        let automaticHr = defaults.object(forKey: Self.automaticHrKey) as? Bool ?? true
+        self.activeAutomaticHr = automaticHr
+        var options = PolarBleSdkOptions()
+        options.automaticallySubscribeToHrNotifications = automaticHr
         // Create bleDeviceManager first, then create the initial bleSdkManager
         // using its shared api — so only ONE CBDeviceListenerImpl / CBCentralManager
         // is ever instantiated at startup.
-        let deviceManager = PolarBleDeviceManager()
+        let deviceManager = PolarBleDeviceManager(api: api, options: options)
         self.bleDeviceManager = deviceManager
         self.bleSdkManager = deviceManager.makeSdkManager()
     }

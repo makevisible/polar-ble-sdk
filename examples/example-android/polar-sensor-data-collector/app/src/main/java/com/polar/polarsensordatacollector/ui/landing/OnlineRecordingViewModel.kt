@@ -6,6 +6,7 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.polar.androidcommunications.api.ble.exceptions.BleDisconnected
+import com.polar.androidcommunications.api.ble.model.gatt.client.ChargeState
 import com.polar.androidcommunications.api.ble.model.gatt.client.pmd.PmdMeasurementType
 import com.polar.polarsensordatacollector.DataCollector
 import com.polar.polarsensordatacollector.repository.DeviceConnectionState
@@ -21,9 +22,12 @@ import com.polar.sdk.api.errors.PolarDeviceDisconnected
 import com.polar.sdk.api.model.*
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -31,6 +35,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -180,6 +186,7 @@ class OnlineRecordingViewModel @Inject constructor(
 
     private val streamsToRestart: MutableSet<PolarBleApi.PolarDeviceDataType> =
         EnumSet.noneOf(PolarBleApi.PolarDeviceDataType::class.java)
+    private var restartJob: Job? = null
 
     private val _uiAvailableOnlineStreamDataTypesState = MutableStateFlow(AvailableOnlineStreamDataState())
     val uiAvailableOnlineStreamDataTypesState: StateFlow<AvailableOnlineStreamDataState> = _uiAvailableOnlineStreamDataTypesState.asStateFlow()
@@ -192,6 +199,13 @@ class OnlineRecordingViewModel @Inject constructor(
 
     private val _uiStreamingState = MutableStateFlow(LiveRecordingUiState())
     val uiStreamingState: StateFlow<LiveRecordingUiState> = _uiStreamingState.asStateFlow()
+
+    private val _uiHrChargingWarning = MutableStateFlow(false)
+    val uiHrChargingWarning: StateFlow<Boolean> = _uiHrChargingWarning.asStateFlow()
+
+    fun acknowledgeHrChargingWarning() {
+        _uiHrChargingWarning.value = false
+    }
 
     private val _checkedDataTypes = MutableStateFlow<Set<PolarBleApi.PolarDeviceDataType>>(emptySet())
     val checkedDataTypes: StateFlow<Set<PolarBleApi.PolarDeviceDataType>> = _checkedDataTypes.asStateFlow()
@@ -312,6 +326,15 @@ class OnlineRecordingViewModel @Inject constructor(
     init {
 
         viewModelScope.launch {
+            combine(polarDeviceStreamingRepository.deviceChargingStates, _uiStreamingState) { states, streaming ->
+                states[identifier] == ChargeState.CHARGING &&
+                    streaming.streamingRecordingState[PolarBleApi.PolarDeviceDataType.HR]?.state == StreamingFeatureState.STATES.RECORDING
+            }.distinctUntilChanged().collect { warn ->
+                _uiHrChargingWarning.value = warn
+            }
+        }
+
+        viewModelScope.launch {
             polarDeviceStreamingRepository.availableFeatures
                 .filter { it.identifier == identifier }
                 .collect { deviceStreamsAvailable ->
@@ -325,26 +348,47 @@ class OnlineRecordingViewModel @Inject constructor(
                 .collect { deviceConnectionState ->
                     when (deviceConnectionState) {
                         is DeviceConnectionState.DeviceDisconnecting -> {
+                            discardPendingRestarts()
                             viewModelScope.launch {
                                 finalizeCollector()
                             }
                         }
                         is DeviceConnectionState.DeviceConnected -> {
-                            val toRestart = synchronized(streamsToRestart) {
-                                streamsToRestart.toList().also { streamsToRestart.clear() }
-                            }
-                            if (toRestart.isNotEmpty()) {
-                                viewModelScope.launch {
-                                    val (ready, failed) = toRestart.partition { waitForFeatureReady(it) }
-                                    failed.forEach { showError(disconnectGuidance(it)) }
-                                    // A stream that does not restart leaves its file open. Close all files.
-                                    // The streams that are ready then start new files.
-                                    if (failed.isNotEmpty()) finalizeCollector()
-                                    ready.forEach { startStream(it) }
+                            val job = synchronized(streamsToRestart) {
+                                if (streamsToRestart.isEmpty() || restartJob?.isActive == true) {
+                                    null
+                                } else {
+                                    viewModelScope.launch(start = CoroutineStart.LAZY) {
+                                        val toRestart = synchronized(streamsToRestart) { streamsToRestart.toList() }
+                                        val (ready, failed) = toRestart.partition { waitForFeatureReady(it) }
+                                        currentCoroutineContext().ensureActive()
+                                        if (failed.isNotEmpty()) {
+                                            failed.forEach { showError(disconnectGuidance(it)) }
+                                            finalizeCollector()
+                                        }
+                                        finalizeJob?.join()
+                                        val context = currentCoroutineContext()
+                                        synchronized(streamsToRestart) {
+                                            context.ensureActive()
+                                            streamsToRestart.removeAll(toRestart.toSet())
+                                            ready.forEach { startStreamNow(it) }
+                                        }
+                                    }.also { restartJob = it }
                                 }
+                            }
+                            job?.start()
+                        }
+                        is DeviceConnectionState.DeviceConnecting -> {
+                            synchronized(streamsToRestart) {
+                                restartJob?.cancel()
+                                restartJob = null
                             }
                         }
                         is DeviceConnectionState.DeviceNotConnected -> {
+                            synchronized(streamsToRestart) {
+                                restartJob?.cancel()
+                                restartJob = null
+                            }
                             // Device fully disconnected (not just a transient reconnect-capable
                             // "disconnecting" state). The View/Share icons for this device's
                             // recordings are no longer relevant, so clear them.
@@ -485,6 +529,8 @@ class OnlineRecordingViewModel @Inject constructor(
     // The user chooses the streams now. Drop any pending restart from an earlier connection error.
     // Return true if a restart was pending.
     private fun discardPendingRestarts(): Boolean = synchronized(streamsToRestart) {
+        restartJob?.cancel()
+        restartJob = null
         streamsToRestart.isNotEmpty().also { streamsToRestart.clear() }
     }
 
@@ -914,6 +960,9 @@ class OnlineRecordingViewModel @Inject constructor(
     }
 
     private fun updateStreamingRecordingState(identifier: String, feature: PolarBleApi.PolarDeviceDataType, state: StreamingFeatureState.STATES, settings: Map<PolarSensorSetting.SettingType, Int> = emptyMap()) {
+        if (feature == PolarBleApi.PolarDeviceDataType.HR && state != StreamingFeatureState.STATES.RECORDING) {
+            _uiHrChargingWarning.value = false
+        }
         _uiStreamingState.update {
             val newSettings: Map<PolarSensorSetting.SettingType, Int> = settings.ifEmpty {
                 if (state == StreamingFeatureState.STATES.PAUSED) {
@@ -961,8 +1010,9 @@ class OnlineRecordingViewModel @Inject constructor(
         return false
     }
 
-    private suspend fun handleStreamError(feature: PolarBleApi.PolarDeviceDataType, errorMsg: String, error: Throwable) {
+    internal suspend fun handleStreamError(feature: PolarBleApi.PolarDeviceDataType, errorMsg: String, error: Throwable) {
         if (StreamUtils.isDeviceInitiatedStop(error)) {
+            _uiHrChargingWarning.value = false
             // Notify before cleanup cancels this job; channel/SDK errors may wrap the cause.
             _uiDeviceStoppedStream.tryEmit(feature)
         }
@@ -972,6 +1022,10 @@ class OnlineRecordingViewModel @Inject constructor(
         // Remember every running stream here, so that all of them restart after reconnection.
         // Do not close the data files here. After reconnection, the streams write to the same files.
         streamErrorMutex.withLock {
+            // An earlier handler can cancel this job before it takes a free lock.
+            // Stop here. A late handler must not stop the streams that restarted after reconnect.
+            // It must not add an old restart to the queue.
+            currentCoroutineContext().ensureActive()
             val jobsToStop = synchronized(streamJobs) {
                 streamJobs.entries
                     .filter { it.value != null }

@@ -56,6 +56,14 @@ Why it matters: when the band disconnects, the app cancels in-flight PFTP operat
 - Upstream 8.6.0 (both platforms) sends the RFC76 host interrupt frame (`00 00 00`, write with response) when a transmitted request, query or write is cancelled while the link is up, waits up to 5 s for its ack and then drains stale response frames for up to 2 s. A cancelled call therefore returns up to ~7 s later than before, and the next PS-FTP operation waits behind it; on disconnect it returns at once.
 - Running the iOS tests: since 8.5.0 `iOSCommunicationsTests` uses `PolarBleSdk` types without a target dependency, so `xcodebuild test -scheme iOSCommunications` fails to link whenever the test bundle links before `PolarBleSdk.framework`. Build the `PolarBleSdk` scheme into the same DerivedData first.
 
+## Status at 9.1.0-visible
+
+- Upstream 9.0.0 deleted `PolarBleSdk.podspec` (Swift Package Manager only; its release notes name Xcode 27 as the minimum). The fork keeps the podspec, at iOS 15, so the app stays on CocoaPods. The pod builds with Xcode 26.6 (`pod lib lint` passes), and `Package.swift` declares only swift-tools 5.5.
+- Android `BDDeviceSessionImpl.authenticate`: upstream rewrote it with a `finally` that removes the bonding observer, which covers the fork's cancellation cleanup. The fork's "bonding wait cancelled" log line is gone.
+- iOS `searchForDevice` now returns upstream's `nearbyDevices` (the stale BLE cache fix, #901). Its stream keeps the fork's cancellation trace line.
+- Android tests no longer need a temporary protoc override: upstream pins protoc 3.25.5, which has an arm64 binary.
+- Every other fork patch carries over unchanged. iOS: 972 tests pass, including the fork's `BlePsFtpClientTest` case.
+
 ## Where
 
 - Fork patches: commits `9d1dfa06` and `1b569393` (first shipped as `8.0.1-visible`), re-merged in `Merge upstream 8.3.0 into visible-fork`. Main files: `BlePsFtpClient.kt` + `BleGattBase.kt` (Android), `BlePsFtpClient.swift` + `AtomicList.swift` + `AsyncCombineHelpers.swift` + `PolarBleApiImpl.swift` (iOS), plus the tests.

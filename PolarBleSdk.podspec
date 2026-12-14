@@ -1,6 +1,6 @@
 Pod::Spec.new do |s|
     s.name              = 'PolarBleSdk'
-    s.version           = '8.6.0-visible'
+    s.version           = '9.1.0-visible'
     s.summary           = 'SDK for Polar sensors'
     s.homepage          = 'https://github.com/makevisible/polar-ble-sdk'
     s.license           = { :type => 'Custom', :file => 'Polar_SDK_License.txt' }
@@ -9,7 +9,7 @@ Pod::Spec.new do |s|
     s.cocoapods_version = '>= 1.10'
     s.source            = { :git => 'https://github.com/makevisible/polar-ble-sdk.git', :tag => s.version.to_s }
 
-    s.ios.deployment_target = '14.0'
+    s.ios.deployment_target = '15.0'
 
     s.source_files = 'sources/iOS/ios-communications/Sources/**/*.swift'
     s.resources = ['sources/iOS/ios-communications/Sources/iOSCommunications/Resources/polar_device_capabilities.json']
