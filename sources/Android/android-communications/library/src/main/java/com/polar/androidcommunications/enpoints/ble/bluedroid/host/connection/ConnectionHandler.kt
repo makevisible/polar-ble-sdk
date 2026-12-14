@@ -693,7 +693,15 @@ class ConnectionHandler(
                         session.nextConnectAllowedTimeMs = 0L
                     }
 
-                    updateSessionState(session, DeviceSessionState.SESSION_CLOSED)
+                    // A watchdog cancel is a failed connect attempt, so the session stays parked for
+                    // automatic reconnection (scan, background link, direct retries) with the backoff
+                    // above. Closing it would stop every reconnect path until the app connects again.
+                    val nextState = if (isWatchdogCancel && automaticReconnection) {
+                        DeviceSessionState.SESSION_OPEN_PARK
+                    } else {
+                        DeviceSessionState.SESSION_CLOSED
+                    }
+                    updateSessionState(session, nextState)
                     changeState(session, ConnectionHandlerState.FREE)
                 }
             }

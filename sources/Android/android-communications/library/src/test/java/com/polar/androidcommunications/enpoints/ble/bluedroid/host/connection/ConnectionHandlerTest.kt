@@ -650,6 +650,59 @@ internal class ConnectionHandlerTest {
         assertFalse(connectionHandler.hasBackgroundLink(session))
     }
 
+    /** Starts a connect for [session] that the Bluetooth stack never answers, as when the device is out of range. */
+    private fun startUnansweredConnect(session: BDDeviceSessionImpl) {
+        var pendingWatchdogCancel = false
+        every { session.pendingWatchdogCancel } answers { pendingWatchdogCancel }
+        every { session.pendingWatchdogCancel = any() } answers { pendingWatchdogCancel = firstArg() }
+        every { mockConnectionInterface.connectDevice(session) } just runs
+        connectionHandler.connectDevice(session, true)
+        assertEquals(BleDeviceSession.DeviceSessionState.SESSION_OPENING, session.sessionState)
+    }
+
+    @Test
+    fun `watchdog timeout parks the session for automatic reconnection`() = runTest {
+        val session = newSession("99:99:99:99:99:01")
+        startUnansweredConnect(session)
+
+        testScope.advanceTimeBy(ConnectionHandler.CONNECTION_WATCHDOG_TIMEOUT_MS + 10)
+        testScope.runCurrent()
+
+        verify(exactly = 1) { mockConnectionInterface.cancelDeviceConnection(session) }
+        assertEquals(BleDeviceSession.DeviceSessionState.SESSION_OPEN_PARK, session.sessionState)
+        assertEquals(ConnectionHandler.ConnectionHandlerState.FREE, connectionHandler.state)
+        verify(exactly = 1) { mockConnectionInterface.connectDeviceInBackground(session) }
+        assertTrue(connectionHandler.hasBackgroundLink(session))
+    }
+
+    @Test
+    fun `watchdog timeout closes the session when automatic reconnection is off`() = runTest {
+        val session = newSession("99:99:99:99:99:02")
+        connectionHandler.setAutomaticReconnection(false)
+        startUnansweredConnect(session)
+
+        testScope.advanceTimeBy(ConnectionHandler.CONNECTION_WATCHDOG_TIMEOUT_MS + 10)
+        testScope.runCurrent()
+
+        assertEquals(BleDeviceSession.DeviceSessionState.SESSION_CLOSED, session.sessionState)
+        assertEquals(ConnectionHandler.ConnectionHandlerState.FREE, connectionHandler.state)
+        assertFalse(connectionHandler.hasBackgroundLink(session))
+    }
+
+    @Test
+    fun `disconnect requested while connecting closes the session`() = runTest {
+        val session = newSession("99:99:99:99:99:03")
+        startUnansweredConnect(session)
+
+        connectionHandler.disconnectDevice(session)
+        testScope.advanceTimeBy(ConnectionHandler.CONNECTION_WATCHDOG_TIMEOUT_MS + 10)
+        testScope.runCurrent()
+
+        assertEquals(BleDeviceSession.DeviceSessionState.SESSION_CLOSED, session.sessionState)
+        assertEquals(ConnectionHandler.ConnectionHandlerState.FREE, connectionHandler.state)
+        assertFalse(connectionHandler.hasBackgroundLink(session))
+    }
+
     @Test
     fun `background link connecting while busy is adopted once the handler is free`() = runTest {
         val session = newSession("77:77:77:77:77:77")
