@@ -54,16 +54,28 @@ final class CBDeviceListenerImplTest: XCTestCase {
         XCTAssertNil(sut.connectionTimeout)
     }
 
-    func test_maxConsecutiveConnectFailures_isTen_whenDefault() {
+    func test_maxConsecutiveConnectFailures_isNil_whenDefault() {
         // Assert
-        XCTAssertEqual(sut.maxConsecutiveConnectFailures, 10)
+        XCTAssertNil(sut.maxConsecutiveConnectFailures)
+    }
+
+    func test_connectRetryPolicy_neverExhausts_whenListenerUsesDefaults() {
+        // Arrange
+        let session = makeSession(.sessionOpening)
+        session.consecutiveConnectFailures = 1000
+
+        // Act
+        let outcome = sut.connectRetryPolicy.evaluate(session, blePowered: true)
+
+        // Assert
+        XCTAssertEqual(outcome, .failureRecorded)
     }
 
     func test_connectRetryPolicy_usesListenerSettings_whenConfigured() {
         // Arrange
         sut.reconnectBackoffBase = 2
         sut.reconnectBackoffMax = 40
-        sut.maxConsecutiveConnectFailures = nil
+        sut.maxConsecutiveConnectFailures = 3
 
         // Act
         let policy = sut.connectRetryPolicy
@@ -71,7 +83,7 @@ final class CBDeviceListenerImplTest: XCTestCase {
         // Assert
         XCTAssertEqual(policy.backoffBase, 2)
         XCTAssertEqual(policy.backoffMax, 40)
-        XCTAssertNil(policy.maxConsecutiveFailures)
+        XCTAssertEqual(policy.maxConsecutiveFailures, 3)
     }
 
     // MARK: - ConnectRetryPolicy

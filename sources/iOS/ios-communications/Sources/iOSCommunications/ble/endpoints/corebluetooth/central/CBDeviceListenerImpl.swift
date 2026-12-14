@@ -153,8 +153,8 @@ public class CBDeviceListenerImpl: NSObject, SDKCBCentralManagerDelegate {
     /// Upper bound of the delay between automatic connection attempts.
     public var reconnectBackoffMax: TimeInterval = 30
     /// Automatic reconnection is abandoned after this many consecutive failed attempts and the
-    /// session is closed. `nil` retries forever.
-    public var maxConsecutiveConnectFailures: Int? = 10
+    /// session is closed. `nil`, the default, retries forever.
+    public var maxConsecutiveConnectFailures: Int? = nil
 
     var connectRetryPolicy: ConnectRetryPolicy {
         ConnectRetryPolicy(backoffBase: reconnectBackoffBase, backoffMax: reconnectBackoffMax, maxConsecutiveFailures: maxConsecutiveConnectFailures)
