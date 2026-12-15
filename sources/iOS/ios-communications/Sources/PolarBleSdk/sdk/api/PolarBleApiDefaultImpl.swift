@@ -31,6 +31,6 @@ public class PolarBleApiDefaultImpl {
     ///
     /// - Returns: version in format major.minor.patch
     public static func versionInfo() -> String {
-        return "9.1.2-visible"
+        return "9.1.3-visible"
     }
 }
