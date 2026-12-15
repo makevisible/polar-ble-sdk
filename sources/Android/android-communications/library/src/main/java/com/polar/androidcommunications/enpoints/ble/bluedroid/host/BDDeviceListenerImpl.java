@@ -337,33 +337,38 @@ public class BDDeviceListenerImpl extends BleDeviceListener {
         @Override
         public boolean startServiceDiscovery(BDDeviceSessionImpl session) {
             boolean result = false;
+            // Protection mechanism if service discovery won't complete. Armed before
+            // discoverServices(): a cached discovery can complete before that call
+            // returns, and a timeout armed afterwards would never be cancelled
+            // (backport of the upstream 8.5.0 fix).
+            if (session.serviceDiscovery != null) {
+                session.serviceDiscovery.dispose();
+            }
+            // The timeout only fails the GATT this discovery was started on, so a reconnect that
+            // swapped the GATT in the meantime is not failed by it.
+            final BluetoothGatt discoveryGatt = session.getGatt();
+            session.serviceDiscovery = Completable.timer(10, TimeUnit.SECONDS, Schedulers.newThread())
+                    .observeOn(Schedulers.io())
+                    .subscribe(
+                            () -> {
+                                BleLogger.e(BDDeviceListenerImpl.TAG, "service discovery timed out");
+                                if (discoveryGatt != null) {
+                                    gattCallback.onServicesDiscovered(discoveryGatt, GATT_FAILURE);
+                                }
+                            },
+                            throwable -> {
+                                BleLogger.e(BDDeviceListenerImpl.TAG, "service discovery timer failed: " + throwable.getLocalizedMessage());
+                                if (discoveryGatt != null) {
+                                    gattCallback.onServicesDiscovered(discoveryGatt, GATT_FAILURE);
+                                }
+                            }
+                    );
             synchronized (session.getGattMutex()) {
                 if (session.getGatt() != null) {
                     session.getGatt().requestConnectionPriority(CONNECTION_PRIORITY_BALANCED);
                     result = session.getGatt().discoverServices();
                 }
             }
-
-            // Protection mechanism if service discovery won't complete
-            if (session.serviceDiscovery != null) {
-                session.serviceDiscovery.dispose();
-            }
-            session.serviceDiscovery = Completable.timer(10, TimeUnit.SECONDS, Schedulers.newThread())
-                    .observeOn(Schedulers.io())
-                    .subscribe(
-                            () -> {
-                                BleLogger.e(BDDeviceListenerImpl.TAG, "service discovery timed out");
-                                if (session.getGatt() != null) {
-                                    gattCallback.onServicesDiscovered(session.getGatt(), GATT_FAILURE);
-                                }
-                            },
-                            throwable -> {
-                                BleLogger.e(BDDeviceListenerImpl.TAG, "service discovery timer failed: " + throwable.getLocalizedMessage());
-                                if (session.getGatt() != null) {
-                                    gattCallback.onServicesDiscovered(session.getGatt(), GATT_FAILURE);
-                                }
-                            }
-                    );
             return result;
         }
 
