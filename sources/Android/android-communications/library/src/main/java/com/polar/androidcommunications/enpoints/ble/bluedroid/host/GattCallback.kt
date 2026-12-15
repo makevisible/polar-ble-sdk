@@ -201,6 +201,7 @@ internal class GattCallback(
                 }
             } else {
                 BleLogger.e(TAG, "service discovery failed: $status")
+                deviceSession.pendingServiceDiscoveryFailure = true
                 postGattEvent(deviceSession, gatt) { connectionHandler.disconnectDevice(deviceSession) }
             }
         }

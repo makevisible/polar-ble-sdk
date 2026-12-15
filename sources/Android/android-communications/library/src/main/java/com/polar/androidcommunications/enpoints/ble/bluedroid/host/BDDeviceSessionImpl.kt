@@ -1053,6 +1053,13 @@ class BDDeviceSessionImpl internal constructor(
     @Volatile
     var pendingWatchdogCancel: Boolean = false
 
+    /**
+     * Set when service discovery fails or times out, before calling disconnectDevice(), so the
+     * handler treats it as a failed connect attempt: backoff, and the session stays parked.
+     */
+    @Volatile
+    var pendingServiceDiscoveryFailure: Boolean = false
+
     companion object {
         private val DESCRIPTOR_CCC: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
         private val TAG: String = BDDeviceSessionImpl::class.java.simpleName

@@ -603,6 +603,7 @@ class ConnectionHandler(
                 session.consecutiveNoCallbackConnects = 0
                 session.nextConnectAllowedTimeMs = 0L
                 session.pendingWatchdogCancel = false
+                session.pendingServiceDiscoveryFailure = false
 
                 // There are devices needing a delay after connection parameters are negotiated and first attribute operation is done
                 val token = attempt
@@ -667,6 +668,10 @@ class ConnectionHandler(
                     // disconnect.  Watchdog-triggered cancels are counted for escalating backoff.
                     val isWatchdogCancel = session.pendingWatchdogCancel
                     session.pendingWatchdogCancel = false
+                    // A failed or timed-out service discovery also ends the attempt through here.
+                    val isServiceDiscoveryFailure = session.pendingServiceDiscoveryFailure
+                    session.pendingServiceDiscoveryFailure = false
+                    val isFailedAttempt = isWatchdogCancel || isServiceDiscoveryFailure
 
                     // cancel pending connection
                     cancelAllSafeGuardJobs()
@@ -675,16 +680,17 @@ class ConnectionHandler(
                     connectionInterface.cancelDeviceConnection(session)
                     observer.deviceConnectionCancelled(session)
 
-                    if (isWatchdogCancel) {
+                    if (isFailedAttempt) {
                         session.consecutiveNoCallbackConnects++
                         val backoffMs = minOf(
                             INITIAL_CONNECT_BACKOFF_MS shl minOf(session.consecutiveNoCallbackConnects - 1, 4),
                             MAX_CONNECT_BACKOFF_MS
                         )
                         session.nextConnectAllowedTimeMs = System.currentTimeMillis() + backoffMs
+                        val cause = if (isWatchdogCancel) "Watchdog-triggered cancel" else "Failed service discovery"
                         BleLogger.w(
                             TAG,
-                            "Watchdog-triggered cancel #${session.consecutiveNoCallbackConnects} for ${session.address}" +
+                            "$cause #${session.consecutiveNoCallbackConnects} for ${session.address}" +
                                 " – next advertisement-triggered connect gated for ${backoffMs}ms"
                         )
                     } else {
@@ -693,10 +699,11 @@ class ConnectionHandler(
                         session.nextConnectAllowedTimeMs = 0L
                     }
 
-                    // A watchdog cancel is a failed connect attempt, so the session stays parked for
-                    // automatic reconnection (scan, background link, direct retries) with the backoff
-                    // above. Closing it would stop every reconnect path until the app connects again.
-                    val nextState = if (isWatchdogCancel && automaticReconnection) {
+                    // A watchdog cancel or a failed service discovery is a failed connect attempt, so
+                    // the session stays parked for automatic reconnection (scan, background link,
+                    // direct retries) with the backoff above. Closing it would stop every reconnect
+                    // path until the app connects again.
+                    val nextState = if (isFailedAttempt && automaticReconnection) {
                         DeviceSessionState.SESSION_OPEN_PARK
                     } else {
                         DeviceSessionState.SESSION_CLOSED
@@ -988,6 +995,7 @@ class ConnectionHandler(
                 connectionInterface.cancelDeviceConnection(session)
                 observer.deviceDisconnected(session)
                 session.pendingWatchdogCancel = false
+                session.pendingServiceDiscoveryFailure = false
                 if (oldState == DeviceSessionState.SESSION_OPENING ||
                     oldState == DeviceSessionState.SESSION_OPEN ||
                     oldState == DeviceSessionState.SESSION_CLOSING
