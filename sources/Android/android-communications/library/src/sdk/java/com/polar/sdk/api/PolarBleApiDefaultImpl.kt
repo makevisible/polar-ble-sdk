@@ -53,6 +53,6 @@ object PolarBleApiDefaultImpl {
      */
     @JvmStatic
     fun versionInfo(): String {
-        return "9.1.3-visible"
+        return "9.1.4-visible"
     }
 }
