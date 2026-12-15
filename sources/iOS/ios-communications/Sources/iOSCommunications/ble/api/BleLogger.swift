@@ -56,7 +56,7 @@ public class BleLogger {
     public static func trace(_ strings: String..., privacy: OSLogPrivacy = .public) {
         sharedInstance.queue.async {
             if (sharedInstance.logLevel & LOG_LEVEL_TRACE) != 0 {
-                let fullLog = "[BLE] " + strings.joined(separator: " ")
+                let fullLog = "D [BLE] " + strings.joined(separator: " ")
                 if let customLogger = sharedInstance.logger {
                     customLogger.logMessage(fullLog, privacy: privacy)
                 } else {
@@ -69,7 +69,7 @@ public class BleLogger {
     public static func error(_ strings: String..., privacy: OSLogPrivacy = .public) {
         sharedInstance.queue.async {
             if (sharedInstance.logLevel & LOG_LEVEL_ERROR) != 0 {
-                let fullLog = "[BLE][ERROR] " + strings.joined(separator: " ")
+                let fullLog = "E [BLE] " + strings.joined(separator: " ")
                 if let customLogger = sharedInstance.logger {
                     customLogger.logMessage(fullLog, privacy: privacy)
                 } else {
@@ -83,7 +83,7 @@ public class BleLogger {
         if let err = error {
             sharedInstance.queue.async {
                 if (sharedInstance.logLevel & LOG_LEVEL_ERROR) != 0 {
-                    let msg = "[BLE][ERROR] " + message + " err: " + err.localizedDescription
+                    let msg = "E [BLE] " + message + " err: " + err.localizedDescription
                     if let customLogger = sharedInstance.logger {
                         customLogger.logMessage(msg, privacy: privacy)
                     } else {
@@ -97,7 +97,7 @@ public class BleLogger {
     public static func trace_hex(_ message: String, data: Data, privacy: OSLogPrivacy = .public) {
         sharedInstance.queue.async {
             if (sharedInstance.logLevel & LOG_LEVEL_HEX) != 0 {
-                let logStr = message + " HEX " + data.map { String(format: "%02X", $0) }.joined(separator: " ")
+                let logStr = "D [BLE] " + message + " HEX " + data.map { String(format: "%02X", $0) }.joined(separator: " ")
                 if let customLogger = sharedInstance.logger {
                     customLogger.logMessage(logStr, privacy: privacy)
                 } else {
@@ -110,7 +110,7 @@ public class BleLogger {
     public static func trace_hex(_ message: String, data: [UInt8], privacy: OSLogPrivacy = .public) {
         sharedInstance.queue.async {
             if (sharedInstance.logLevel & LOG_LEVEL_HEX) != 0 {
-                let logStr = message + " HEX " + data.map { String(format: "%02X", $0) }.joined(separator: " ")
+                let logStr = "D [BLE] " + message + " HEX " + data.map { String(format: "%02X", $0) }.joined(separator: " ")
                 if let customLogger = sharedInstance.logger {
                     customLogger.logMessage(logStr, privacy: privacy)
                 } else {

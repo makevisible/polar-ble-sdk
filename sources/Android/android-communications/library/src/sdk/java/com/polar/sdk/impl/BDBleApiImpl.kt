@@ -303,7 +303,7 @@ class BDBleApiImpl private constructor(
             }
 
             override fun e(tag: String, msg: String) {
-                logError("E [$tag] $msg")
+                logError("[$tag] $msg")
             }
 
             override fun w(tag: String, msg: String) {
@@ -319,7 +319,7 @@ class BDBleApiImpl private constructor(
             }
 
             override fun e_hex(tag: String, msg: String, data: ByteArray) {
-                logError("E [$tag] $msg hex: ${data.joinToString(" ") { "%02x".format(it) }}")
+                logError("[$tag] $msg hex: ${data.joinToString(" ") { "%02x".format(it) }}")
             }
         })
 
@@ -3747,7 +3747,7 @@ class BDBleApiImpl private constructor(
     }
 
     private fun logError(message: String) {
-        logger?.message("Error: $message")
+        logger?.message("E $message")
     }
 
     override fun fetchSession(identifier: String): BleDeviceSession? {
